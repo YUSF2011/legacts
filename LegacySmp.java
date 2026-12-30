@@ -50,6 +50,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.Filterable;
 import net.minecraft.util.Prediction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.CraftingMenu;
@@ -117,6 +120,8 @@ public class LegacySmp implements ModInitializer {
    private int ticks;
    private boolean dirty;
    private final Map<String, Preview> previews = new HashMap<>();
+   private final Map<String, Integer> chosen = new HashMap<>();
+   private static final String TOOL = "legacy_smp_tool";
    private static LegacySmp instance;
    private final Map<String, ChestCorner> chest1 = new HashMap<>();
    private final Map<String, ChestCorner> chest2 = new HashMap<>();
@@ -173,7 +178,6 @@ public class LegacySmp implements ModInitializer {
          }
       });
       ServerTickEvents.END_SERVER_TICK.register((EndTick)s -> {
-         this.expirePreviews();
          if (++this.ticks % 1200 == 0) {
             this.decay();
             if (this.dirty) {
@@ -185,6 +189,39 @@ public class LegacySmp implements ModInitializer {
          if (this.ticks % 20 == 0) {
             s.getPlayerList().getPlayers().forEach(this::checkNames);
          }
+      });
+      UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+         if (hand != InteractionHand.MAIN_HAND || !(player instanceof ServerPlayer p)) {
+            return InteractionResult.PASS;
+         }
+
+         String tool = toolType(p.getMainHandItem());
+         if (tool.equals("save")) {
+            this.toolCorner(p, this.pos2, 2, hit.getBlockPos());
+            return InteractionResult.SUCCESS;
+         } else if (tool.equals("load")) {
+            BlockPos clicked = hit.getBlockPos();
+            this.loadAt(p, p.level().getBlockState(clicked).canBeReplaced() ? clicked : clicked.relative(hit.getDirection()));
+            return InteractionResult.SUCCESS;
+         }
+
+         return InteractionResult.PASS;
+      });
+      AttackBlockCallback.EVENT.register((player, level, hand, pos, direction) -> {
+         if (!(player instanceof ServerPlayer p)) {
+            return InteractionResult.PASS;
+         }
+
+         String tool = toolType(p.getMainHandItem());
+         if (tool.equals("save")) {
+            this.toolCorner(p, this.pos1, 1, pos);
+            return InteractionResult.SUCCESS;
+         } else if (tool.equals("load")) {
+            this.nextBlueprint(p);
+            return InteractionResult.SUCCESS;
+         }
+
+         return InteractionResult.PASS;
       });
       CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> {
          dispatcher.register(Commands.literal("quest")
@@ -202,7 +239,8 @@ public class LegacySmp implements ModInitializer {
          dispatcher.register(Commands.literal("blueprint")
             .then(run("pos1", p -> this.corner(p, this.pos1, 1)))
             .then(run("pos2", p -> this.corner(p, this.pos2, 2)))
-            .then(Commands.literal("save").then(Commands.argument("name", StringArgumentType.greedyString())
+            .then(Commands.literal("load").then(run("tool", this::loadTool)))
+            .then(Commands.literal("save").then(run("tool", this::saveTool)).then(Commands.argument("name", StringArgumentType.greedyString())
                .executes(c -> this.saveBlueprint(player(c.getSource()), StringArgumentType.getString(c, "name")))))
             .then(run("shop", this::shop))
             .then(run("rotate", this::rotate))
@@ -551,7 +589,9 @@ public class LegacySmp implements ModInitializer {
       BlockPos b = this.pos2.get(id(p));
       if (a != null && b != null) {
          ItemStack price = p.getMainHandItem();
-         if (price.isEmpty()) {
+         if (!toolType(price).isEmpty()) {
+            return say(p, "Switch to the price item first. The tool cannot be the price.");
+         } else if (price.isEmpty()) {
             return say(p, "Hold the price in your main hand, for example 5 diamonds.");
          } else {
             BlockPos min = new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
@@ -658,7 +698,7 @@ public class LegacySmp implements ModInitializer {
       int turn = this.turns.merge(id(p), 1, (a, b) -> (a + b) % 4);
       Preview preview = this.previews.get(id(p));
       if (preview != null) {
-         this.previewBlueprint(p, preview.blueprintId());
+         this.showPreview(p, preview.blueprintId(), preview.origin());
       }
 
       return say(p, "Blueprint rotation: " + turn * 90 + " degrees.");
@@ -667,11 +707,10 @@ public class LegacySmp implements ModInitializer {
    private record Placement(BlockPos pos, BlockState state) {
    }
 
-   private List<Placement> layout(ServerPlayer p, Blueprint bp) {
+   private List<Placement> layout(ServerPlayer p, Blueprint bp, BlockPos origin) {
       int turn = this.turns.getOrDefault(id(p), 0);
       int maxX = bp.parts.stream().mapToInt(part -> part.x).max().orElse(0);
       int maxZ = bp.parts.stream().mapToInt(part -> part.z).max().orElse(0);
-      BlockPos origin = p.blockPosition().offset(1, 0, 1);
       List<Placement> result = new ArrayList<>();
 
       for (Part part : bp.parts) {
@@ -877,6 +916,8 @@ public class LegacySmp implements ModInitializer {
       private final List<Integer> shown = new ArrayList<>();
       private int page;
       private int selected;
+      private boolean materials;
+      private int materialPage;
 
       ShopMenu(int containerId, Inventory inventory, ServerPlayer viewer) {
          this(containerId, inventory, viewer, new SimpleContainer(54));
@@ -887,6 +928,47 @@ public class LegacySmp implements ModInitializer {
          this.viewer = viewer;
          this.screen = screen;
          this.draw();
+      }
+
+      private void showMaterials(int blueprintId) {
+         this.selected = blueprintId;
+         this.materials = true;
+         this.materialPage = 0;
+         this.draw();
+      }
+
+      private void drawMaterials(Blueprint bp) {
+         List<Entry<Item, Integer>> list = new ArrayList<>(LegacySmp.materials(bp).entrySet());
+         list.sort((a, b) -> b.getValue() - a.getValue());
+         List<Container> sources = LegacySmp.this.sources(this.viewer);
+         this.materialPage = Math.max(0, Math.min(this.materialPage, (list.size() - 1) / 45));
+         int total = 0;
+         int missing = 0;
+
+         for (int i = 0; i < list.size(); i++) {
+            Item item = list.get(i).getKey();
+            int need = list.get(i).getValue();
+            int have = count(sources, new ItemStack(item));
+            int short_ = Math.max(0, need - have);
+            total += need;
+            missing += short_;
+            int slot = i - this.materialPage * 45;
+            if (slot >= 0 && slot < 45) {
+               ItemStack sample = new ItemStack(item);
+               int size = sample.getMaxStackSize();
+               ItemStack entry = icon(item, sample.getHoverName().getString(), "Total: " + amountText(need, size),
+                  "Missing: " + amountText(short_, size), "Available: " + have);
+               entry.setCount(Math.min(need, size));
+               this.screen.setItem(slot, entry);
+            }
+         }
+
+         this.screen.setItem(45, icon(Items.ARROW, "Previous page"));
+         this.screen.setItem(47, icon(Items.BARRIER, "Back"));
+         this.screen.setItem(49, icon(Items.BOOK, bp.name, "Blocks in build: " + bp.parts.size(), "Items needed: " + total,
+            "Missing: " + missing, "Material types: " + list.size()));
+         this.screen.setItem(51, icon(Items.CLOCK, "Refresh"));
+         this.screen.setItem(53, icon(Items.ARROW, "Next page"));
       }
 
       private void draw() {
@@ -905,11 +987,14 @@ public class LegacySmp implements ModInitializer {
 
             this.screen.setItem(45, icon(Items.ARROW, "Previous page"));
             this.screen.setItem(53, icon(Items.ARROW, "Next page"));
+         } else if (this.materials) {
+            this.drawMaterials(bp);
          } else {
+            LegacySmp.this.chosen.put(id(this.viewer), bp.id);
             this.screen.setItem(4, this.card(bp));
             this.screen.setItem(19, owns(this.viewer, bp) ? icon(Items.EMERALD, "You own this")
                : icon(Items.EMERALD, "Buy", "Price: " + describe(LegacySmp.this.decode(bp.price))));
-            this.screen.setItem(21, icon(Items.BOOK, "Materials", "Lists what you need in chat"));
+            this.screen.setItem(21, icon(Items.BOOK, "Materials", "Shows what you need"));
             this.screen.setItem(23, icon(Items.SPYGLASS, "Preview", "Shows where it will be built"));
             this.screen.setItem(25, icon(Items.COMPASS, "Rotate", "Now: " + LegacySmp.this.turns.getOrDefault(id(this.viewer), 0) * 90 + " degrees"));
             this.screen.setItem(31, icon(Items.BRICKS, "Build it here", "Uses your selected chests, then your inventory"));
@@ -951,6 +1036,17 @@ public class LegacySmp implements ModInitializer {
             } else if (slot == 53) {
                this.page++;
             }
+         } else if (this.materials) {
+            if (slot == 45) {
+               this.materialPage--;
+            } else if (slot == 53) {
+               this.materialPage++;
+            } else if (slot == 47) {
+               this.materials = false;
+            }
+         } else if (slot == 21) {
+            this.materials = true;
+            this.materialPage = 0;
          } else if (slot == 49) {
             this.selected = 0;
          } else if (slot == 19) {
@@ -959,12 +1055,10 @@ public class LegacySmp implements ModInitializer {
             LegacySmp.this.rotate(this.viewer);
          } else if (slot >= 38 && slot <= 42) {
             LegacySmp.this.rate(this.viewer, this.selected, slot - 37);
-         } else if (slot == 21 || slot == 23 || slot == 31) {
+         } else if (slot == 23 || slot == 31) {
             int blueprintId = this.selected;
             this.viewer.closeContainer();
-            if (slot == 21) {
-               LegacySmp.this.blueprintInfo(this.viewer, blueprintId);
-            } else if (slot == 23) {
+            if (slot == 23) {
                LegacySmp.this.previewBlueprint(this.viewer, blueprintId);
             } else {
                LegacySmp.this.pasteBlueprint(this.viewer, blueprintId);
@@ -994,18 +1088,24 @@ public class LegacySmp implements ModInitializer {
    }
 
    private int blueprintInfo(ServerPlayer p, int blueprintId) {
-      LegacySmp.Blueprint bp = this.blueprint(blueprintId);
-      if (bp == null) {
+      if (this.blueprint(blueprintId) == null) {
          return say(p, "No such blueprint.");
-      } else {
-         say(p, bp.name + " needs:");
-         List<Container> sources = this.sources(p);
-         materials(bp).forEach((item, amount) -> {
-            ItemStack sample = new ItemStack(item);
-            say(p, amount + " " + sample.getHoverName().getString() + " (you have " + count(sources, sample) + ")");
-         });
-         return 1;
       }
+
+      p.openMenu(new SimpleMenuProvider((containerId, inventory, player) -> {
+         ShopMenu menu = new ShopMenu(containerId, inventory, p);
+         menu.showMaterials(blueprintId);
+         return menu;
+      }, Component.literal("Material List")));
+      return 1;
+   }
+
+   private static String amountText(int amount, int stack) {
+      if (amount < stack) {
+         return String.valueOf(amount);
+      }
+
+      return amount + " = " + amount / stack + " x " + stack + " + " + amount % stack;
    }
 
    private int buyBlueprint(ServerPlayer p, int blueprintId) {
@@ -1030,12 +1130,17 @@ public class LegacySmp implements ModInitializer {
    }
 
    private int previewBlueprint(ServerPlayer p, int blueprintId) {
+      return this.showPreview(p, blueprintId, p.blockPosition().offset(1, 0, 1));
+   }
+
+   private int showPreview(ServerPlayer p, int blueprintId, BlockPos origin) {
       LegacySmp.Blueprint bp = this.blueprint(blueprintId);
       if (bp == null) {
          return say(p, "No such blueprint.");
       } else {
          this.hidePreview(p);
-         List<Placement> layout = this.layout(p, bp);
+         this.chosen.put(id(p), blueprintId);
+         List<Placement> layout = this.layout(p, bp, origin);
          ServerLevel level = p.level();
          List<Integer> ids = new ArrayList<>();
          boolean shell = layout.size() <= 1500;
@@ -1048,12 +1153,12 @@ public class LegacySmp implements ModInitializer {
             ids.add(ghost(p, level, placement.pos(), placement.state(), 0.45F));
          }
 
-         this.previews.put(id(p), new Preview(blueprintId, ids, this.ticks + 1200));
-         return say(p, "Preview shown for 60 seconds. Only you can see it. Use /blueprint preview off to hide it.");
+         this.previews.put(id(p), new Preview(blueprintId, ids, origin, level.dimension().toString()));
+         return say(p, "Previewing " + bp.name + ". Paste with /blueprint paste " + bp.id + " or hide with /blueprint preview off.");
       }
    }
 
-   private record Preview(int blueprintId, List<Integer> ids, int expires) {
+   private record Preview(int blueprintId, List<Integer> ids, BlockPos origin, String dimension) {
    }
 
    /** Sends a block display to one player only. It is never added to the world. */
@@ -1081,12 +1186,75 @@ public class LegacySmp implements ModInitializer {
       return say(p, "Preview hidden.");
    }
 
-   private void expirePreviews() {
-      for (ServerPlayer p : this.server.getPlayerList().getPlayers()) {
-         Preview preview = this.previews.get(id(p));
-         if (preview != null && this.ticks >= preview.expires()) {
-            this.hidePreview(p);
+   private static String toolType(ItemStack stack) {
+      return ((CustomData)stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY)).copyTag().getStringOr(TOOL, "");
+   }
+
+   private int giveTool(ServerPlayer p, Item item, String type, String name, String help) {
+      Inventory inv = p.getInventory();
+
+      for (int i = 0; i < inv.getContainerSize(); i++) {
+         if (toolType(inv.getItem(i)).equals(type)) {
+            return say(p, "You already have it. " + help);
          }
+      }
+
+      ItemStack stack = new ItemStack(item);
+      stack.set(DataComponents.ITEM_NAME, Component.literal(name));
+      CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString(TOOL, type));
+      give(p, stack);
+      return say(p, help);
+   }
+
+   private int saveTool(ServerPlayer p) {
+      return this.giveTool(p, Items.BLAZE_ROD, "save", "Blueprint Save Tool",
+         "Left click a block for pos1, right click for pos2. Then hold the price and use /blueprint save <name>.");
+   }
+
+   private int loadTool(ServerPlayer p) {
+      return this.giveTool(p, Items.BREEZE_ROD, "load", "Blueprint Load Tool",
+         "Left click a block to switch blueprint, right click to place the preview.");
+   }
+
+   private void toolCorner(ServerPlayer p, Map<String, BlockPos> corners, int number, BlockPos pos) {
+      if (!pos.equals(corners.put(id(p), pos.immutable()))) {
+         say(p, "pos" + number + " set to " + pos.getX() + ", " + pos.getY() + ", " + pos.getZ());
+      }
+   }
+
+   private void loadAt(ServerPlayer p, BlockPos origin) {
+      Blueprint bp = this.blueprint(this.chosen.getOrDefault(id(p), 0));
+      if (bp == null) {
+         bp = this.data.blueprints.stream().filter(x -> owns(p, x)).findFirst().orElse(null);
+      }
+
+      if (bp == null) {
+         say(p, "You have no blueprint yet. Pick one in /blueprint shop.");
+      } else {
+         this.showPreview(p, bp.id, origin);
+      }
+   }
+
+   private void nextBlueprint(ServerPlayer p) {
+      List<Blueprint> mine = this.data.blueprints.stream().filter(x -> owns(p, x)).toList();
+      if (mine.isEmpty()) {
+         say(p, "You have no blueprint yet. Pick one in /blueprint shop.");
+         return;
+      }
+
+      int current = this.chosen.getOrDefault(id(p), 0);
+      int index = 0;
+
+      for (int i = 0; i < mine.size(); i++) {
+         if (mine.get(i).id == current) {
+            index = (i + 1) % mine.size();
+         }
+      }
+
+      Blueprint bp = mine.get(index);
+      if (bp.id != current) {
+         this.chosen.put(id(p), bp.id);
+         say(p, "Selected #" + bp.id + " " + bp.name);
       }
    }
 
@@ -1100,7 +1268,16 @@ public class LegacySmp implements ModInitializer {
          return say(p, "You cannot build here.");
       } else {
          ServerLevel level = p.level();
-         List<Placement> layout = this.layout(p, bp);
+         Preview preview = this.previews.get(id(p));
+         BlockPos origin = p.blockPosition().offset(1, 0, 1);
+         if (preview != null && preview.blueprintId() == blueprintId && preview.dimension().equals(level.dimension().toString())) {
+            origin = preview.origin();
+            if (origin.distSqr(p.blockPosition()) > 4096.0) {
+               return say(p, "Get within 64 blocks of the preview, or use /blueprint preview off.");
+            }
+         }
+
+         List<Placement> layout = this.layout(p, bp, origin);
 
          for (Placement placement : layout) {
             if (!level.hasChunkAt(placement.pos()) || !level.getBlockState(placement.pos()).canBeReplaced()) {
@@ -1113,7 +1290,7 @@ public class LegacySmp implements ModInitializer {
 
          for (Entry<Item, Integer> entry : needed.entrySet()) {
             if (count(sources, new ItemStack(entry.getKey())) < entry.getValue()) {
-               return say(p, "Not enough materials. Check /blueprint info " + bp.id);
+               return say(p, "Not enough materials. Open /blueprint info " + bp.id);
             }
          }
 
