@@ -1,0 +1,20 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put files in folders
+        run: |
+          mkdir -p src/main/java/smp/legacy/mixin src/main/resources
+          mv LegacySmp.java src/main/java/smp/legacy/
+          mv BlockDisplayAccessor.java BlockItemMixin.java DisplayAccessor.java src/main/java/smp/legacy/mixin/
+          mv fabric.mod.json legacy_smp.mixins.json src/main/resources/
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 25 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 9.9.4 }
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with: { name: legacy-smp-jar, path: build/libs/*.jar }
